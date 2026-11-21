@@ -3,6 +3,14 @@
 import os
 from flask import Blueprint, abort, jsonify, request, send_file
 
+from advisor.data.metatrader_client import (
+    MetaTraderServerError,
+    check_mt5_server_status,
+    fetch_mt5_historical_data,
+    normalize_mt5_timeframe,
+    validate_mt5_count,
+    validate_mt5_symbol,
+)
 from advisor.data.validator import validate_period_and_interval, validate_ticker
 from advisor.services.orchestrator import (
     DEFAULT_SAMPLE_TICKERS,
@@ -13,6 +21,7 @@ from advisor.services.orchestrator import (
 from advisor.strategies.registry import StrategyRegistry
 
 strategies_bp = Blueprint("strategies", __name__, url_prefix="/api/strategies")
+metatrader_bp = Blueprint("metatrader", __name__, url_prefix="/api/metatrader")
 
 
 def _validate_request_params() -> tuple[str, float, str, str]:
@@ -314,4 +323,77 @@ def optimize_strategy():
     return jsonify({
         "status": "ok",
         "optimization": report,
+    })
+
+
+@metatrader_bp.route("/status", methods=["GET"])
+def metatrader_status():
+    """HTTP endpoint to inspect metatrader-server bridge and EA readiness."""
+    try:
+        bridge_status = check_mt5_server_status()
+    except MetaTraderServerError as exc:
+        code = exc.status_code if exc.status_code in (429, 502, 503) else 503
+        abort(code, description=str(exc))
+
+    return jsonify({
+        "status": "ok",
+        "metatrader": bridge_status,
+    })
+
+
+@metatrader_bp.route("/history", methods=["GET"])
+def metatrader_history():
+    """
+    HTTP endpoint to fetch historical OHLCV bars from metatrader-server.
+
+    Query Parameters:
+    -----------------
+    - symbol: str (default 'EURUSD')
+    - timeframe / tf: str (default 'H1'; accepts MT5 timeframes or advisor intervals like '1h', '1d')
+    - count / limit: int (default 50; range 1..5000)
+    """
+    symbol_raw = request.args.get("symbol", "EURUSD")
+    try:
+        symbol = validate_mt5_symbol(symbol_raw)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+    tf_raw = request.args.get("timeframe", request.args.get("tf", "H1"))
+    try:
+        timeframe = normalize_mt5_timeframe(tf_raw)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+    count_raw = request.args.get("count", request.args.get("limit", "50"))
+    try:
+        count = validate_mt5_count(int(count_raw))
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+    try:
+        df = fetch_mt5_historical_data(symbol=symbol, timeframe=timeframe, count=count)
+    except MetaTraderServerError as exc:
+        code = exc.status_code if exc.status_code in (429, 502, 503) else 503
+        abort(code, description=str(exc))
+    except ValueError as exc:
+        abort(404, description=str(exc))
+
+    bars = [
+        {
+            "date": ts.isoformat(),
+            "open": float(row["Open"]),
+            "high": float(row["High"]),
+            "low": float(row["Low"]),
+            "close": float(row["Close"]),
+            "volume": float(row["Volume"]),
+        }
+        for ts, row in df.iterrows()
+    ]
+
+    return jsonify({
+        "status": "ok",
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "count": len(bars),
+        "bars": bars,
     })

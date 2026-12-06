@@ -22,6 +22,10 @@ class AtrTrailingStopStrategy(BaseStrategy):
 
     atr_period: int = 14
     atr_multiplier: float = 2.0
+    min_hold_bars: int = 0
+    cooldown_bars: int = 0
+    trend_ema_period: int = 0
+    long_only: bool = False
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
         """
@@ -82,59 +86,97 @@ class AtrTrailingStopStrategy(BaseStrategy):
         # Calculate Average True Range (ATR)
         df['ATR'] = df['TR'].ewm(span=self.atr_period, adjust=False).mean()
 
-        # Initialize Trailing Stops and Signals
-        df['Buy_Stop'] = np.nan
-        df['Sell_Stop'] = np.nan
-        df['Signal'] = 'Hold'
+        # Optional trend confirmation EMA
+        trend_ema_vals = (
+            df['Close'].ewm(span=self.trend_ema_period, adjust=False).mean().to_numpy()
+            if self.trend_ema_period > 0
+            else None
+        )
+
+        # Initialize Trailing Stops and Signals using fast numpy/list buffers
+        n = len(df)
+        atr_vals = df['ATR'].to_numpy()
+        close_vals = df['Close'].to_numpy()
+        buy_stops = np.full(n, np.nan, dtype=float)
+        sell_stops = np.full(n, np.nan, dtype=float)
+        signals = ['Hold'] * n
 
         long_position = False
         short_position = False
+        entry_idx = -10**9
+        last_exit_idx = -10**9
 
-        for i in range(1, len(df)):
-            current_atr = df['ATR'].iloc[i]
-            current_close = df['Close'].iloc[i]
-            prev_close = df['Close'].iloc[i - 1]
-            prev_buy_stop = df['Buy_Stop'].iloc[i - 1]
-            prev_sell_stop = df['Sell_Stop'].iloc[i - 1]
+        for i in range(1, n):
+            current_atr = atr_vals[i]
+            current_close = close_vals[i]
+            prev_close = close_vals[i - 1]
+            prev_buy_stop = buy_stops[i - 1]
+            prev_sell_stop = sell_stops[i - 1]
 
             if not long_position and not short_position:
+                cooldown_ok = (i - last_exit_idx) >= self.cooldown_bars
+                trend_ok = trend_ema_vals is None or current_close > trend_ema_vals[i]
                 # Potential Buy Signal
-                if current_close > prev_close and (current_close - prev_close) > (current_atr * self.atr_multiplier / 2):
+                if (
+                    cooldown_ok
+                    and trend_ok
+                    and current_close > prev_close
+                    and (current_close - prev_close) > (current_atr * self.atr_multiplier / 2)
+                ):
                     long_position = True
-                    df.loc[df.index[i], 'Signal'] = 'Buy'
-                    df.loc[df.index[i], 'Buy_Stop'] = current_close - (current_atr * self.atr_multiplier)
-                # Potential Sell Signal
-                elif current_close < prev_close and (prev_close - current_close) > (current_atr * self.atr_multiplier / 2):
+                    entry_idx = i
+                    signals[i] = 'Buy'
+                    buy_stops[i] = current_close - (current_atr * self.atr_multiplier)
+                # Potential Sell Signal (skipped in long_only mode)
+                elif (
+                    not self.long_only
+                    and cooldown_ok
+                    and current_close < prev_close
+                    and (prev_close - current_close) > (current_atr * self.atr_multiplier / 2)
+                ):
                     short_position = True
-                    df.loc[df.index[i], 'Signal'] = 'Sell'
-                    df.loc[df.index[i], 'Sell_Stop'] = current_close + (current_atr * self.atr_multiplier)
+                    entry_idx = i
+                    signals[i] = 'Sell'
+                    sell_stops[i] = current_close + (current_atr * self.atr_multiplier)
 
             elif long_position:
                 new_buy_stop = current_close - (current_atr * self.atr_multiplier)
-                df.loc[df.index[i], 'Buy_Stop'] = (
-                    new_buy_stop if np.isnan(prev_buy_stop) else max(prev_buy_stop, new_buy_stop)
-                )
-                if current_close < df['Buy_Stop'].iloc[i]:
+                buy_stop_i = new_buy_stop if np.isnan(prev_buy_stop) else max(prev_buy_stop, new_buy_stop)
+                buy_stops[i] = buy_stop_i
+                if current_close < buy_stop_i and (i - entry_idx) >= self.min_hold_bars:
                     long_position = False
-                    df.loc[df.index[i], 'Signal'] = 'Sell'
+                    last_exit_idx = i
+                    signals[i] = 'Sell'
                 else:
-                    df.loc[df.index[i], 'Signal'] = 'Hold'
+                    signals[i] = 'Hold'
 
             elif short_position:
                 new_sell_stop = current_close + (current_atr * self.atr_multiplier)
-                df.loc[df.index[i], 'Sell_Stop'] = (
-                    new_sell_stop if np.isnan(prev_sell_stop) else min(prev_sell_stop, new_sell_stop)
-                )
-                if current_close > df['Sell_Stop'].iloc[i]:
+                sell_stop_i = new_sell_stop if np.isnan(prev_sell_stop) else min(prev_sell_stop, new_sell_stop)
+                sell_stops[i] = sell_stop_i
+                if current_close > sell_stop_i and (i - entry_idx) >= self.min_hold_bars:
                     short_position = False
-                    df.loc[df.index[i], 'Signal'] = 'Buy'
+                    last_exit_idx = i
+                    signals[i] = 'Buy'
                 else:
-                    df.loc[df.index[i], 'Signal'] = 'Hold'
+                    signals[i] = 'Hold'
+
+        df['Buy_Stop'] = buy_stops
+        df['Sell_Stop'] = sell_stops
+        df['Signal'] = signals
 
         return df[['Close', 'ATR', 'Buy_Stop', 'Sell_Stop', 'Signal']]
 
 
-def atr_trailing_stop(data: pd.DataFrame, atr_period: int = 14, atr_multiplier: float = 2.0) -> pd.DataFrame:
+def atr_trailing_stop(
+    data: pd.DataFrame,
+    atr_period: int = 14,
+    atr_multiplier: float = 2.0,
+    min_hold_bars: int = 0,
+    cooldown_bars: int = 0,
+    trend_ema_period: int = 0,
+    long_only: bool = False,
+) -> pd.DataFrame:
     """
     Functional wrapper for the ATR Trailing Stop strategy.
 
@@ -155,10 +197,25 @@ def atr_trailing_stop(data: pd.DataFrame, atr_period: int = 14, atr_multiplier: 
         Lookback span for exponential ATR smoothing.
     atr_multiplier : float, default 2.0
         Multiplier applied to ATR for distance of trailing stops.
+    min_hold_bars : int, default 0
+        Minimum bars to hold before allowing stop exit (fee-aware churn reduction).
+    cooldown_bars : int, default 0
+        Minimum bars to wait after exit before re-entering.
+    trend_ema_period : int, default 0
+        Optional trend filter EMA span (>0 requires Close > EMA for long entry).
+    long_only : bool, default False
+        When True, disables short-side entries so short-covers do not emit spurious Buy signals.
 
     Returns:
     --------
     pd.DataFrame
         Strategy output with indicator columns and signals.
     """
-    return AtrTrailingStopStrategy(atr_period=atr_period, atr_multiplier=atr_multiplier).generate_signals(data)
+    return AtrTrailingStopStrategy(
+        atr_period=atr_period,
+        atr_multiplier=atr_multiplier,
+        min_hold_bars=min_hold_bars,
+        cooldown_bars=cooldown_bars,
+        trend_ema_period=trend_ema_period,
+        long_only=long_only,
+    ).generate_signals(data)

@@ -12,6 +12,47 @@ class SignalType:
     HOLD = "Hold"
 
 
+def apply_signal_filters(
+    signals: pd.Series,
+    min_hold_bars: int = 0,
+    cooldown_bars: int = 0,
+) -> pd.Series:
+    """Filter raw Buy/Sell signals to suppress rapid whipsaws under broker fees.
+
+    Tracks a simple long-only state machine over the signal series:
+    - When flat: a 'Buy' is accepted only if at least `cooldown_bars` bars have
+      elapsed since the previous 'Sell' exit; otherwise it is suppressed to 'Hold'.
+      Redundant 'Sell' signals while flat are left as 'Hold'.
+    - When long: a 'Sell' is accepted only if at least `min_hold_bars` bars have
+      elapsed since entry; otherwise it is suppressed to 'Hold'. Redundant 'Buy'
+      signals while already long are suppressed to 'Hold'.
+
+    When both `min_hold_bars <= 0` and `cooldown_bars <= 0`, returns `signals`
+    unchanged to guarantee exact backward compatibility.
+    """
+    if min_hold_bars <= 0 and cooldown_bars <= 0:
+        return signals
+
+    filtered = [SignalType.HOLD] * len(signals)
+    in_position = False
+    entry_idx = -10**9
+    last_exit_idx = -10**9
+
+    for i, sig in enumerate(signals):
+        if not in_position:
+            if sig == SignalType.BUY and (i - last_exit_idx) >= cooldown_bars:
+                filtered[i] = SignalType.BUY
+                in_position = True
+                entry_idx = i
+        else:
+            if sig == SignalType.SELL and (i - entry_idx) >= min_hold_bars:
+                filtered[i] = SignalType.SELL
+                in_position = False
+                last_exit_idx = i
+
+    return pd.Series(filtered, index=signals.index, dtype=object)
+
+
 class BaseStrategy(ABC):
     """
     Abstract base class establishing the contract for all trading strategies.

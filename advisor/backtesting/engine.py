@@ -3,6 +3,7 @@
 import numpy as np
 import pandas as pd
 
+from advisor.backtesting.fees import FeeSchedule
 from advisor.backtesting.metrics import calculate_metrics
 from advisor.backtesting.models import BacktestConfig, BacktestResult
 
@@ -71,7 +72,8 @@ class BacktestEngine:
         signals = df[cfg.signal_col].to_numpy()
         n = len(prices)
 
-        one_way_cost_rate = (cfg.fee_bps + cfg.slippage_bps) / 10000.0
+        fee_schedule = cfg.resolve_fee_schedule()
+        slippage_rate = cfg.slippage_bps / 10_000.0
 
         if n < 2:
             return BacktestResult(
@@ -85,6 +87,7 @@ class BacktestEngine:
                 n_trades=0,
                 trade_returns=[],
                 skipped_buys_due_to_cash=0,
+                total_fees_paid=0.0,
             )
 
         atr_values = None
@@ -106,17 +109,64 @@ class BacktestEngine:
 
         if cfg.initial_cash is not None:
             return self._run_cash_constrained(
-                prices, signals, n, one_way_cost_rate, float(cfg.initial_cash), atr_values=atr_values
+                prices,
+                signals,
+                n,
+                fee_schedule,
+                slippage_rate,
+                float(cfg.initial_cash),
+                atr_values=atr_values,
             )
         else:
-            return self._run_legacy_unit(prices, signals, n, one_way_cost_rate, atr_values=atr_values)
+            return self._run_legacy_unit(
+                prices,
+                signals,
+                n,
+                fee_schedule,
+                slippage_rate,
+                atr_values=atr_values,
+            )
+
+    @staticmethod
+    def _max_affordable_shares(
+        cash: float,
+        price: float,
+        exec_buy_price: float,
+        fee_schedule: FeeSchedule,
+    ) -> int:
+        """Compute the maximum integer shares affordable from `cash` including fees."""
+        if cash <= 0.0 or price <= 0.0 or exec_buy_price <= 0.0:
+            return 0
+        unit_var_cost = (
+            exec_buy_price
+            + price * (fee_schedule.fee_bps / 10_000.0)
+            + fee_schedule.per_share_fee
+            + fee_schedule.clearing_per_share
+        )
+        if unit_var_cost <= 0.0:
+            return 0
+        hi = int(cash // unit_var_cost)
+        if hi <= 0:
+            return 0
+        if hi * exec_buy_price + fee_schedule.calc_commission(float(hi), price, side="buy") <= cash:
+            return hi
+        lo = 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cost = mid * exec_buy_price + fee_schedule.calc_commission(float(mid), price, side="buy")
+            if cost <= cash:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
 
     def _run_cash_constrained(
         self,
         prices: np.ndarray,
         signals: np.ndarray,
         n: int,
-        one_way_cost_rate: float,
+        fee_schedule: FeeSchedule,
+        slippage_rate: float,
         initial_cash: float,
         atr_values: np.ndarray | None = None,
     ) -> BacktestResult:
@@ -181,6 +231,7 @@ class BacktestEngine:
         equity = np.zeros(n, dtype=float)
         trade_returns: list[float] = []
         skipped_buys_due_to_cash = 0
+        total_fees_paid = 0.0
 
         for i in range(n):
             price = prices[i]
@@ -213,7 +264,10 @@ class BacktestEngine:
                     risk_exit = True
 
                 if risk_exit:
-                    exit_value = shares * price * (1.0 - one_way_cost_rate)
+                    exec_sell_price = price * (1.0 - slippage_rate)
+                    exit_fee = fee_schedule.calc_commission(shares, price, side="sell")
+                    exit_value = shares * exec_sell_price - exit_fee
+                    total_fees_paid += exit_fee
                     trade_ret = (
                         (exit_value - entry_total_cost) / entry_total_cost
                         if entry_total_cost > 0
@@ -231,12 +285,14 @@ class BacktestEngine:
                     entry_index = -1
 
             if signals[i] == 'Buy' and not in_position and price > 0:
-                per_share_cost = price * (1.0 + one_way_cost_rate)
-                max_shares = int(cash // per_share_cost)
+                exec_buy_price = price * (1.0 + slippage_rate)
+                max_shares = self._max_affordable_shares(cash, price, exec_buy_price, fee_schedule)
                 if max_shares >= 1:
                     shares = float(max_shares)
-                    entry_total_cost = shares * per_share_cost
+                    entry_fee = fee_schedule.calc_commission(shares, price, side="buy")
+                    entry_total_cost = shares * exec_buy_price + entry_fee
                     cash -= entry_total_cost
+                    total_fees_paid += entry_fee
                     in_position = True
                     entry_price_raw = price
                     peak_price = price
@@ -252,7 +308,10 @@ class BacktestEngine:
                 else:
                     skipped_buys_due_to_cash += 1
             elif signals[i] == 'Sell' and in_position and price > 0:
-                exit_value = shares * price * (1.0 - one_way_cost_rate)
+                exec_sell_price = price * (1.0 - slippage_rate)
+                exit_fee = fee_schedule.calc_commission(shares, price, side="sell")
+                exit_value = shares * exec_sell_price - exit_fee
+                total_fees_paid += exit_fee
                 trade_ret = (
                     (exit_value - entry_total_cost) / entry_total_cost
                     if entry_total_cost > 0
@@ -272,7 +331,10 @@ class BacktestEngine:
             equity[i] = cash + shares * price
 
         if in_position:
-            exit_value = shares * prices[-1] * (1.0 - one_way_cost_rate)
+            exec_sell_price = prices[-1] * (1.0 - slippage_rate)
+            exit_fee = fee_schedule.calc_commission(shares, prices[-1], side="sell")
+            exit_value = shares * exec_sell_price - exit_fee
+            total_fees_paid += exit_fee
             trade_ret = (
                 (exit_value - entry_total_cost) / entry_total_cost
                 if entry_total_cost > 0
@@ -293,6 +355,7 @@ class BacktestEngine:
             n_bars=n,
             total_return_pct=total_return,
             skipped_buys=skipped_buys_due_to_cash,
+            total_fees_paid=total_fees_paid,
         )
 
     def _run_legacy_unit(
@@ -300,7 +363,8 @@ class BacktestEngine:
         prices: np.ndarray,
         signals: np.ndarray,
         n: int,
-        one_way_cost_rate: float,
+        fee_schedule: FeeSchedule,
+        slippage_rate: float,
         atr_values: np.ndarray | None = None,
     ) -> BacktestResult:
         """
@@ -357,6 +421,7 @@ class BacktestEngine:
         positions = np.zeros(n)
         cost_rets = np.zeros(n)
         trade_returns: list[float] = []
+        total_fees_paid = 0.0
 
         for i in range(n):
             if in_position:
@@ -387,7 +452,11 @@ class BacktestEngine:
                     risk_exit = True
 
                 if risk_exit:
-                    exit_price_exec = prices[i] * (1.0 - one_way_cost_rate)
+                    exit_fee = fee_schedule.calc_commission(1.0, prices[i], side="sell")
+                    exit_fee_rate = exit_fee / prices[i] if prices[i] > 0 else 0.0
+                    exit_cost_rate = slippage_rate + exit_fee_rate
+                    exit_price_exec = prices[i] * (1.0 - exit_cost_rate)
+                    total_fees_paid += exit_fee
                     trade_returns.append((exit_price_exec - entry_price_exec) / entry_price_exec)
                     in_position = False
                     entry_price_raw = 0.0
@@ -397,13 +466,16 @@ class BacktestEngine:
                     target_price = None
                     entry_index = -1
                     positions[i] = 1.0
-                    cost_rets[i] += one_way_cost_rate
+                    cost_rets[i] += exit_cost_rate
                     continue
 
             if signals[i] == 'Buy' and not in_position:
+                entry_fee = fee_schedule.calc_commission(1.0, prices[i], side="buy")
+                entry_fee_rate = entry_fee / prices[i] if prices[i] > 0 else 0.0
+                entry_cost_rate = slippage_rate + entry_fee_rate
                 in_position = True
                 entry_price_raw = prices[i]
-                entry_price_exec = prices[i] * (1.0 + one_way_cost_rate)
+                entry_price_exec = prices[i] * (1.0 + entry_cost_rate)
                 peak_price = prices[i]
                 entry_index = i
                 stop_price = None
@@ -415,10 +487,15 @@ class BacktestEngine:
                     if cfg.take_profit_atr_mult is not None:
                         target_price = prices[i] + (cfg.take_profit_atr_mult * curr_atr)
                 positions[i] = 0.0
-                cost_rets[i] += one_way_cost_rate
+                cost_rets[i] += entry_cost_rate
+                total_fees_paid += entry_fee
             elif signals[i] == 'Sell' and in_position:
+                exit_fee = fee_schedule.calc_commission(1.0, prices[i], side="sell")
+                exit_fee_rate = exit_fee / prices[i] if prices[i] > 0 else 0.0
+                exit_cost_rate = slippage_rate + exit_fee_rate
                 in_position = False
-                exit_price_exec = prices[i] * (1.0 - one_way_cost_rate)
+                exit_price_exec = prices[i] * (1.0 - exit_cost_rate)
+                total_fees_paid += exit_fee
                 trade_returns.append((exit_price_exec - entry_price_exec) / entry_price_exec)
                 entry_price_raw = 0.0
                 entry_price_exec = 0.0
@@ -427,14 +504,18 @@ class BacktestEngine:
                 target_price = None
                 entry_index = -1
                 positions[i] = 1.0
-                cost_rets[i] += one_way_cost_rate
+                cost_rets[i] += exit_cost_rate
             elif in_position:
                 positions[i] = 1.0
 
         if in_position:
-            exit_price_exec = prices[-1] * (1.0 - one_way_cost_rate)
+            exit_fee = fee_schedule.calc_commission(1.0, prices[-1], side="sell")
+            exit_fee_rate = exit_fee / prices[-1] if prices[-1] > 0 else 0.0
+            exit_cost_rate = slippage_rate + exit_fee_rate
+            exit_price_exec = prices[-1] * (1.0 - exit_cost_rate)
+            total_fees_paid += exit_fee
             trade_returns.append((exit_price_exec - entry_price_exec) / entry_price_exec)
-            cost_rets[-1] += one_way_cost_rate
+            cost_rets[-1] += exit_cost_rate
 
         price_rets = np.concatenate(
             [[0.0], np.diff(prices) / np.where(prices[:-1] != 0, prices[:-1], 1e-12)]
@@ -450,6 +531,7 @@ class BacktestEngine:
             n_bars=n,
             total_return_pct=total_return,
             skipped_buys=0,
+            total_fees_paid=total_fees_paid,
         )
 
 
@@ -468,6 +550,11 @@ def backtest_strategy(
     stop_loss_atr_mult: float | None = None,
     take_profit_atr_mult: float | None = None,
     atr_col: str | None = None,
+    fee_schedule: FeeSchedule | str | None = None,
+    min_commission: float = 0.0,
+    per_share_fee: float = 0.0,
+    fixed_fee: float = 0.0,
+    max_commission: float | None = None,
 ) -> dict:
     """
     Long-only backtest engine function for any strategy emitting Buy/Sell/Hold signals.
@@ -526,6 +613,11 @@ def backtest_strategy(
         close_col=close_col,
         fee_bps=fee_bps,
         slippage_bps=slippage_bps,
+        fee_schedule=fee_schedule,
+        min_commission=min_commission,
+        per_share_fee=per_share_fee,
+        fixed_fee=fixed_fee,
+        max_commission=max_commission,
         initial_cash=initial_cash,
         stop_loss_pct=stop_loss_pct,
         take_profit_pct=take_profit_pct,

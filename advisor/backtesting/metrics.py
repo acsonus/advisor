@@ -12,6 +12,7 @@ def calculate_metrics(
     n_bars: int,
     total_return_pct: float,
     skipped_buys: int = 0,
+    total_fees_paid: float = 0.0,
 ) -> BacktestResult:
     """
     Compute comprehensive portfolio performance, risk-adjusted returns, and trade statistics.
@@ -110,4 +111,5 @@ def calculate_metrics(
         n_trades=n_trades,
         trade_returns=trade_returns,
         skipped_buys_due_to_cash=skipped_buys,
+        total_fees_paid=round(float(total_fees_paid), 4),
     )

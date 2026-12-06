@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 import pandas as pd
 
-from advisor.strategies.base import BaseStrategy
+from advisor.strategies.base import BaseStrategy, apply_signal_filters
 
 
 @dataclass
@@ -22,6 +22,11 @@ class MacdHistogramReversalStrategy(BaseStrategy):
     fast_period: int = 12
     slow_period: int = 26
     signal_period: int = 9
+    min_hold_bars: int = 0
+    cooldown_bars: int = 0
+    trend_ema_period: int = 0
+    confirm_bars: int = 1
+    hist_threshold_pct: float = 0.0
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
         """
@@ -81,11 +86,34 @@ class MacdHistogramReversalStrategy(BaseStrategy):
         # Generate Signals
         df['Signal'] = 'Hold'
 
-        # Buy signal: Histogram turns positive from negative
-        df.loc[(df['MACD_Histogram'].shift(1) < 0) & (df['MACD_Histogram'] >= 0), 'Signal'] = 'Buy'
+        hist = df['MACD_Histogram']
+        if self.confirm_bars > 1:
+            n = self.confirm_bars
+            pos_run = (hist >= 0).rolling(window=n, min_periods=n).sum() == n
+            neg_run = (hist <= 0).rolling(window=n, min_periods=n).sum() == n
+            buy_cond = (hist.shift(n) < 0) & pos_run
+            sell_cond = (hist.shift(n) > 0) & neg_run
+        else:
+            buy_cond = (hist.shift(1) < 0) & (hist >= 0)
+            sell_cond = (hist.shift(1) > 0) & (hist <= 0)
 
-        # Sell signal: Histogram turns negative from positive
-        df.loc[(df['MACD_Histogram'].shift(1) > 0) & (df['MACD_Histogram'] <= 0), 'Signal'] = 'Sell'
+        if self.hist_threshold_pct > 0.0:
+            rel_hist = hist.abs() / df['Close'].replace(0, pd.NA)
+            buy_cond = buy_cond & (rel_hist >= self.hist_threshold_pct)
+            sell_cond = sell_cond & (rel_hist >= self.hist_threshold_pct)
+
+        if self.trend_ema_period > 0:
+            trend_ema = df['Close'].ewm(span=self.trend_ema_period, adjust=False).mean()
+            buy_cond = buy_cond & (df['Close'] > trend_ema)
+
+        df.loc[buy_cond, 'Signal'] = 'Buy'
+        df.loc[sell_cond, 'Signal'] = 'Sell'
+
+        df['Signal'] = apply_signal_filters(
+            df['Signal'],
+            min_hold_bars=self.min_hold_bars,
+            cooldown_bars=self.cooldown_bars,
+        )
 
         return df[['Close', 'MACD', 'Signal_Line', 'MACD_Histogram', 'Signal']]
 
@@ -95,37 +123,22 @@ def macd_histogram_reversal_strategy(
     fast_period: int = 12,
     slow_period: int = 26,
     signal_period: int = 9,
+    min_hold_bars: int = 0,
+    cooldown_bars: int = 0,
+    trend_ema_period: int = 0,
+    confirm_bars: int = 1,
+    hist_threshold_pct: float = 0.0,
 ) -> pd.DataFrame:
     """
     Functional wrapper for the MACD Histogram Reversal strategy.
-
-    Goal:
-    -----
-    Preserve functional API parity for external scripts and existing test suites.
-
-    Execution Principle:
-    --------------------
-    Instantiates `MacdHistogramReversalStrategy` with the specified periods and calls
-    `generate_signals(data)`.
-
-    Parameters:
-    -----------
-    data : pd.DataFrame
-        OHLCV market price series.
-    fast_period : int, default 12
-        Lookback span for fast EMA.
-    slow_period : int, default 26
-        Lookback span for slow EMA.
-    signal_period : int, default 9
-        Lookback span for smoothing MACD into the signal line.
-
-    Returns:
-    --------
-    pd.DataFrame
-        Strategy output with MACD indicators and signals.
     """
     return MacdHistogramReversalStrategy(
         fast_period=fast_period,
         slow_period=slow_period,
         signal_period=signal_period,
+        min_hold_bars=min_hold_bars,
+        cooldown_bars=cooldown_bars,
+        trend_ema_period=trend_ema_period,
+        confirm_bars=confirm_bars,
+        hist_threshold_pct=hist_threshold_pct,
     ).generate_signals(data)

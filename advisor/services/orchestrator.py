@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from advisor.backtesting import backtest_strategy
+from advisor.backtesting import backtest_strategy, get_fee_schedule
 from advisor.data import download_data, to_naive_s
 from advisor.optimization import StrategyOptimizer
 from advisor.reporting import generate_report
@@ -13,6 +13,7 @@ from advisor.strategies import (
     bollinger_squeeze_strategy,
     calculate_vwap,
     get_effective_params,
+    get_fee_aware_params,
     macd_histogram_reversal_strategy,
     ma_rsi_strategy,
     save_optimal_params,
@@ -156,6 +157,8 @@ def run_simulation_for_ticker(
     initial_cash: float,
     commission_bps: float,
     use_optimal_params: bool = False,
+    fee_profile: str | None = None,
+    fee_aware: bool = False,
 ) -> dict:
     """
     Run backtest simulations across all core strategies for a single ticker.
@@ -213,11 +216,22 @@ def run_simulation_for_ticker(
         'vwap_cross',
     ]
 
+    resolved_fee_schedule = get_fee_schedule(fee_profile) if fee_profile else None
+
     strategy_results = {}
     for strategy_name in strategy_names:
         strat_params, risk_params = ({}, {})
+        if fee_aware:
+            strat_params.update(
+                get_fee_aware_params(
+                    strategy_name,
+                    interval=interval,
+                    fee_profile=fee_profile,
+                )
+            )
         if use_optimal_params:
-            strat_params, risk_params = get_effective_params(ticker, strategy_name)
+            opt_strat_params, risk_params = get_effective_params(ticker, strategy_name)
+            strat_params.update(opt_strat_params)
 
         strategy = StrategyRegistry.get(strategy_name, **strat_params)
         signals_df = strategy.generate_signals(data)
@@ -236,6 +250,7 @@ def run_simulation_for_ticker(
             signal_col='Signal',
             close_col='Close',
             fee_bps=commission_bps,
+            fee_schedule=resolved_fee_schedule,
             slippage_bps=0.0,
             initial_cash=initial_cash,
             stop_loss_pct=risk_params.get('stop_loss_pct'),
@@ -250,17 +265,21 @@ def run_simulation_for_ticker(
         strategy_results[strategy_name] = {
             'total_return_pct': metrics['total_return_pct'],
             'profit': profit_amount,
+            'total_fees_paid': metrics.get('total_fees_paid', 0.0),
             'n_trades': metrics['n_trades'],
             'win_rate_pct': metrics['win_rate_pct'],
             'max_drawdown_pct': metrics['max_drawdown_pct'],
             'sharpe_ratio': metrics['sharpe_ratio'],
             'skipped_buys_due_to_cash': metrics.get('skipped_buys_due_to_cash', 0),
-            'used_optimal_params': bool(strat_params or risk_params),
+            'used_optimal_params': bool(use_optimal_params and (strat_params or risk_params)),
+            'fee_aware': bool(fee_aware),
         }
 
     return {
         'ticker': ticker,
         'bars': int(len(data)),
+        'fee_profile': resolved_fee_schedule.name if resolved_fee_schedule else None,
+        'fee_aware': bool(fee_aware),
         'strategies': strategy_results,
     }
 

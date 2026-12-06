@@ -3,6 +3,7 @@
 import os
 from flask import Blueprint, abort, jsonify, request, send_file
 
+from advisor.backtesting import get_fee_schedule
 from advisor.data.metatrader_client import (
     MetaTraderServerError,
     check_mt5_server_status,
@@ -204,18 +205,35 @@ def simulate_strategies():
 
     use_optimal = request.args.get('use_optimal', 'false').strip().lower() in ('true', '1', 'yes')
 
+    fee_profile_raw = request.args.get('fee_profile', '').strip()
+    fee_profile = fee_profile_raw if fee_profile_raw else None
+    if fee_profile is not None:
+        try:
+            get_fee_schedule(fee_profile)
+        except ValueError as exc:
+            abort(400, description=str(exc))
+
+    fee_aware_raw = request.args.get('fee_aware', '').strip().lower()
+    fee_aware = fee_aware_raw in ('true', '1', 'yes')
+
     results = []
     errors = []
     for ticker in tickers:
         try:
-            ticker_result = run_simulation_for_ticker(
-                ticker=ticker,
-                period=period,
-                interval=interval,
-                initial_cash=initial_cash,
-                commission_bps=commission_bps,
-                use_optimal_params=use_optimal,
-            )
+            sim_kwargs = {
+                'ticker': ticker,
+                'period': period,
+                'interval': interval,
+                'initial_cash': initial_cash,
+                'commission_bps': commission_bps,
+                'use_optimal_params': use_optimal,
+            }
+            if fee_profile is not None:
+                sim_kwargs['fee_profile'] = fee_profile
+            if fee_aware_raw:
+                sim_kwargs['fee_aware'] = fee_aware
+
+            ticker_result = run_simulation_for_ticker(**sim_kwargs)
             results.append(ticker_result)
         except Exception as exc:
             errors.append({'ticker': ticker, 'error': str(exc)})
@@ -227,6 +245,8 @@ def simulate_strategies():
             'interval': interval,
             'initial_cash': initial_cash,
             'commission_bps': commission_bps,
+            'fee_profile': fee_profile,
+            'fee_aware': fee_aware,
             'use_optimal': use_optimal,
         },
         'results': results,

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 import pandas as pd
 
-from advisor.strategies.base import BaseStrategy
+from advisor.strategies.base import BaseStrategy, apply_signal_filters
 
 
 @dataclass
@@ -23,6 +23,11 @@ class BollingerSqueezeStrategy(BaseStrategy):
     num_std_dev: float = 2.0
     squeeze_window: int = 100
     squeeze_threshold: float = 0.2
+    min_hold_bars: int = 0
+    cooldown_bars: int = 0
+    trend_ema_period: int = 0
+    breakout_buffer_pct: float = 0.0
+    exit_on_middle_band: bool = False
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
         """
@@ -94,11 +99,29 @@ class BollingerSqueezeStrategy(BaseStrategy):
         # Generate Signals
         df['Signal'] = 'Hold'
 
-        # Buy signal: Price breaks above upper band after a squeeze
-        df.loc[(df['Is_Squeeze'].shift(1) == True) & (df['Close'] > df['Upper_Band'].shift(1)), 'Signal'] = 'Buy'
+        upper_trigger = df['Upper_Band'].shift(1) * (1.0 + self.breakout_buffer_pct)
+        lower_trigger = df['Lower_Band'].shift(1) * (1.0 - self.breakout_buffer_pct)
 
-        # Sell signal: Price breaks below lower band after a squeeze
-        df.loc[(df['Is_Squeeze'].shift(1) == True) & (df['Close'] < df['Lower_Band'].shift(1)), 'Signal'] = 'Sell'
+        buy_cond = (df['Is_Squeeze'].shift(1) == True) & (df['Close'] > upper_trigger)
+        if self.trend_ema_period > 0:
+            trend_ema = df['Close'].ewm(span=self.trend_ema_period, adjust=False).mean()
+            buy_cond = buy_cond & (df['Close'] > trend_ema)
+
+        sell_cond = (df['Is_Squeeze'].shift(1) == True) & (df['Close'] < lower_trigger)
+        if self.exit_on_middle_band:
+            sell_cond = sell_cond | (
+                (df['Close'].shift(1) >= df['Middle_Band'].shift(1))
+                & (df['Close'] < df['Middle_Band'])
+            )
+
+        df.loc[buy_cond, 'Signal'] = 'Buy'
+        df.loc[sell_cond, 'Signal'] = 'Sell'
+
+        df['Signal'] = apply_signal_filters(
+            df['Signal'],
+            min_hold_bars=self.min_hold_bars,
+            cooldown_bars=self.cooldown_bars,
+        )
 
         return df[['Close', 'Middle_Band', 'Upper_Band', 'Lower_Band', 'BB_Width', 'Is_Squeeze', 'Signal']]
 
@@ -109,40 +132,23 @@ def bollinger_squeeze_strategy(
     num_std_dev: float = 2.0,
     squeeze_window: int = 100,
     squeeze_threshold: float = 0.2,
+    min_hold_bars: int = 0,
+    cooldown_bars: int = 0,
+    trend_ema_period: int = 0,
+    breakout_buffer_pct: float = 0.0,
+    exit_on_middle_band: bool = False,
 ) -> pd.DataFrame:
     """
     Functional wrapper for the Bollinger Band Squeeze Breakout strategy.
-
-    Goal:
-    -----
-    Preserve functional API parity for callers and test suites.
-
-    Execution Principle:
-    --------------------
-    Instantiates `BollingerSqueezeStrategy` with the supplied configuration parameters
-    and delegates execution to its `generate_signals` method.
-
-    Parameters:
-    -----------
-    data : pd.DataFrame
-        OHLCV price series.
-    window : int, default 20
-        Moving average and volatility lookback window.
-    num_std_dev : float, default 2.0
-        Standard deviation band width multiplier.
-    squeeze_window : int, default 100
-        Lookback duration for computing minimum band width baseline.
-    squeeze_threshold : float, default 0.2
-        Sensitivity threshold above rolling minimum for qualifying as a squeeze.
-
-    Returns:
-    --------
-    pd.DataFrame
-        Strategy output DataFrame containing indicators and trade signals.
     """
     return BollingerSqueezeStrategy(
         window=window,
         num_std_dev=num_std_dev,
         squeeze_window=squeeze_window,
         squeeze_threshold=squeeze_threshold,
+        min_hold_bars=min_hold_bars,
+        cooldown_bars=cooldown_bars,
+        trend_ema_period=trend_ema_period,
+        breakout_buffer_pct=breakout_buffer_pct,
+        exit_on_middle_band=exit_on_middle_band,
     ).generate_signals(data)

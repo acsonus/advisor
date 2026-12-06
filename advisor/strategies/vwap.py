@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import ClassVar
 import pandas as pd
 
-from advisor.strategies.base import BaseStrategy
+from advisor.strategies.base import BaseStrategy, apply_signal_filters
 
 
 @dataclass
@@ -18,6 +18,12 @@ class VwapStrategy(BaseStrategy):
 
     name: ClassVar[str] = "vwap"
     description: ClassVar[str] = "VWAP price crossover strategy"
+
+    min_hold_bars: int = 0
+    cooldown_bars: int = 0
+    band_pct: float = 0.0
+    rolling_window: int = 0
+    trend_ema_period: int = 0
 
     def generate_signals(self, data: pd.DataFrame) -> pd.DataFrame:
         """
@@ -67,46 +73,57 @@ class VwapStrategy(BaseStrategy):
         # Calculate Typical Price (TP)
         df['TP'] = (df['High'] + df['Low'] + df['Close']) / 3.0
 
-        # Calculate Cumulative TP * Volume
+        # Calculate TP * Volume (cumulative by default, or rolling window if configured)
         df['TP_Volume'] = df['TP'] * df['Volume']
-        df['Cumulative_TP_Volume'] = df['TP_Volume'].cumsum()
-
-        # Calculate Cumulative Volume
-        df['Cumulative_Volume'] = df['Volume'].cumsum()
+        if self.rolling_window > 0:
+            df['Cumulative_TP_Volume'] = df['TP_Volume'].rolling(window=self.rolling_window, min_periods=1).sum()
+            df['Cumulative_Volume'] = df['Volume'].rolling(window=self.rolling_window, min_periods=1).sum()
+        else:
+            df['Cumulative_TP_Volume'] = df['TP_Volume'].cumsum()
+            df['Cumulative_Volume'] = df['Volume'].cumsum()
 
         # Calculate VWAP
         df['VWAP'] = df['Cumulative_TP_Volume'] / df['Cumulative_Volume']
 
         # Generate Signals
         df['Signal'] = 'Hold'
-        # Buy signal: Close price crosses above VWAP
-        df.loc[(df['Close'].shift(1) <= df['VWAP'].shift(1)) & (df['Close'] > df['VWAP']), 'Signal'] = 'Buy'
-        # Sell signal: Close price crosses below VWAP
-        df.loc[(df['Close'].shift(1) >= df['VWAP'].shift(1)) & (df['Close'] < df['VWAP']), 'Signal'] = 'Sell'
+        upper_vwap = df['VWAP'] * (1.0 + self.band_pct)
+        lower_vwap = df['VWAP'] * (1.0 - self.band_pct)
+
+        buy_cond = (df['Close'].shift(1) <= upper_vwap.shift(1)) & (df['Close'] > upper_vwap)
+        sell_cond = (df['Close'].shift(1) >= lower_vwap.shift(1)) & (df['Close'] < lower_vwap)
+
+        if self.trend_ema_period > 0:
+            trend_ema = df['Close'].ewm(span=self.trend_ema_period, adjust=False).mean()
+            buy_cond = buy_cond & (df['Close'] > trend_ema)
+
+        df.loc[buy_cond, 'Signal'] = 'Buy'
+        df.loc[sell_cond, 'Signal'] = 'Sell'
+
+        df['Signal'] = apply_signal_filters(
+            df['Signal'],
+            min_hold_bars=self.min_hold_bars,
+            cooldown_bars=self.cooldown_bars,
+        )
 
         return df[['Close', 'Volume', 'VWAP', 'Signal']]
 
 
-def calculate_vwap(data: pd.DataFrame) -> pd.DataFrame:
+def calculate_vwap(
+    data: pd.DataFrame,
+    min_hold_bars: int = 0,
+    cooldown_bars: int = 0,
+    band_pct: float = 0.0,
+    rolling_window: int = 0,
+    trend_ema_period: int = 0,
+) -> pd.DataFrame:
     """
     Functional wrapper for VWAP calculation and crossover signal generation.
-
-    Goal:
-    -----
-    Preserve backward compatibility with functional test suites and calling scripts.
-
-    Execution Principle:
-    --------------------
-    Instantiates `VwapStrategy` and calls its `generate_signals(data)` method.
-
-    Parameters:
-    -----------
-    data : pd.DataFrame
-        OHLCV market price series.
-
-    Returns:
-    --------
-    pd.DataFrame
-        Strategy output with VWAP indicators and signals.
     """
-    return VwapStrategy().generate_signals(data)
+    return VwapStrategy(
+        min_hold_bars=min_hold_bars,
+        cooldown_bars=cooldown_bars,
+        band_pct=band_pct,
+        rolling_window=rolling_window,
+        trend_ema_period=trend_ema_period,
+    ).generate_signals(data)

@@ -3,6 +3,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
+from advisor.backtesting.fees import FeeSchedule, get_fee_schedule
+
 
 @dataclass
 class BacktestConfig:
@@ -12,6 +14,11 @@ class BacktestConfig:
     close_col: str = 'Close'
     fee_bps: float = 0.0
     slippage_bps: float = 0.0
+    fee_schedule: FeeSchedule | str | None = None
+    min_commission: float = 0.0
+    per_share_fee: float = 0.0
+    fixed_fee: float = 0.0
+    max_commission: float | None = None
     initial_cash: float | None = None
     stop_loss_pct: float | None = None
     take_profit_pct: float | None = None
@@ -47,6 +54,20 @@ class BacktestConfig:
         """
         if self.fee_bps < 0 or self.slippage_bps < 0:
             raise ValueError("fee_bps and slippage_bps must be non-negative")
+        if self.min_commission < 0 or self.per_share_fee < 0 or self.fixed_fee < 0:
+            raise ValueError("min_commission, per_share_fee, and fixed_fee must be non-negative")
+        if self.max_commission is not None:
+            if self.max_commission < 0:
+                raise ValueError("max_commission must be non-negative when provided")
+            if self.max_commission < self.min_commission:
+                raise ValueError("max_commission must be >= min_commission")
+        if self.fee_schedule is not None:
+            if isinstance(self.fee_schedule, str):
+                get_fee_schedule(self.fee_schedule)
+            elif isinstance(self.fee_schedule, FeeSchedule):
+                self.fee_schedule.validate()
+            else:
+                raise TypeError("fee_schedule must be a FeeSchedule instance, preset name string, or None")
         if self.initial_cash is not None and self.initial_cash <= 0:
             raise ValueError("initial_cash must be positive when provided")
         if self.stop_loss_pct is not None and self.stop_loss_pct <= 0:
@@ -61,6 +82,21 @@ class BacktestConfig:
             raise ValueError("stop_loss_atr_mult must be positive when provided")
         if self.take_profit_atr_mult is not None and self.take_profit_atr_mult <= 0:
             raise ValueError("take_profit_atr_mult must be positive when provided")
+
+    def resolve_fee_schedule(self) -> FeeSchedule:
+        """Resolve the active FeeSchedule from `fee_schedule` or flat/per-share fields."""
+        if isinstance(self.fee_schedule, FeeSchedule):
+            return self.fee_schedule
+        if isinstance(self.fee_schedule, str):
+            return get_fee_schedule(self.fee_schedule)
+        return FeeSchedule(
+            name="flat_bps",
+            fee_bps=self.fee_bps,
+            per_share_fee=self.per_share_fee,
+            fixed_fee=self.fixed_fee,
+            min_commission=self.min_commission,
+            max_commission=self.max_commission,
+        )
 
 
 @dataclass
@@ -90,6 +126,7 @@ class BacktestResult:
     n_trades: int
     trade_returns: list[float] = field(default_factory=list)
     skipped_buys_due_to_cash: int = 0
+    total_fees_paid: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """
@@ -122,4 +159,5 @@ class BacktestResult:
             'n_trades': self.n_trades,
             'trade_returns': self.trade_returns,
             'skipped_buys_due_to_cash': self.skipped_buys_due_to_cash,
+            'total_fees_paid': self.total_fees_paid,
         }

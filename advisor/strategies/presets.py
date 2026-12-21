@@ -70,6 +70,13 @@ FEE_AWARE_DAILY_PRESETS: dict[str, dict[str, Any]] = {
         "rolling_window": 20,
         "trend_ema_period": 50,
     },
+    "sepa_breakout": {
+        "pivot_window": 20,
+        "volume_mult": 1.5,
+        "exit_ma_period": 20,
+        "min_hold_bars": 10,
+        "cooldown_bars": 5,
+    },
 }
 
 FEE_AWARE_INTRADAY_PRESETS: dict[str, dict[str, Any]] = {
@@ -126,6 +133,13 @@ FEE_AWARE_INTRADAY_PRESETS: dict[str, dict[str, Any]] = {
         "band_pct": 0.015,
         "rolling_window": 40,
         "trend_ema_period": 100,
+    },
+    "sepa_breakout": {
+        "pivot_window": 40,
+        "volume_mult": 1.5,
+        "exit_ma_period": 40,
+        "min_hold_bars": 25,
+        "cooldown_bars": 15,
     },
 }
 

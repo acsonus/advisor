@@ -14,6 +14,7 @@ from advisor.strategies.param_store import (
 )
 from advisor.strategies.presets import FEE_AWARE_PRESETS, get_fee_aware_params
 from advisor.strategies.registry import StrategyRegistry
+from advisor.strategies.sepa import SepaBreakoutStrategy, sepa_breakout_strategy
 from advisor.strategies.vwap import VwapStrategy, calculate_vwap
 
 __all__ = [
@@ -31,6 +32,8 @@ __all__ = [
     "bollinger_squeeze_strategy",
     "MacdHistogramReversalStrategy",
     "macd_histogram_reversal_strategy",
+    "SepaBreakoutStrategy",
+    "sepa_breakout_strategy",
     "VwapStrategy",
     "calculate_vwap",
     "GapFillStrategy",

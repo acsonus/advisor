@@ -28,6 +28,8 @@ class BacktestConfig:
     stop_loss_atr_mult: float | None = None
     take_profit_atr_mult: float | None = None
     atr_col: str | None = None
+    execution_mode: str = 'close'  # 'close' | 'next_open'
+    risk_per_trade_pct: float | None = None
 
     def validate(self) -> None:
         """
@@ -82,6 +84,10 @@ class BacktestConfig:
             raise ValueError("stop_loss_atr_mult must be positive when provided")
         if self.take_profit_atr_mult is not None and self.take_profit_atr_mult <= 0:
             raise ValueError("take_profit_atr_mult must be positive when provided")
+        if self.execution_mode not in ('close', 'next_open'):
+            raise ValueError("execution_mode must be 'close' or 'next_open'")
+        if self.risk_per_trade_pct is not None and not (0 < self.risk_per_trade_pct <= 100):
+            raise ValueError("risk_per_trade_pct must be in (0, 100] when provided")
 
     def resolve_fee_schedule(self) -> FeeSchedule:
         """Resolve the active FeeSchedule from `fee_schedule` or flat/per-share fields."""

@@ -6,6 +6,7 @@ from advisor.strategies.base import BaseStrategy
 from advisor.strategies.bollinger import BollingerSqueezeStrategy
 from advisor.strategies.macd import MacdHistogramReversalStrategy
 from advisor.strategies.ma_rsi import MaRsiStrategy
+from advisor.strategies.sepa import SepaBreakoutStrategy
 from advisor.strategies.vwap import VwapStrategy
 
 
@@ -104,3 +105,4 @@ StrategyRegistry.register("bollinger_squeeze", BollingerSqueezeStrategy)
 StrategyRegistry.register("macd_histogram_reversal", MacdHistogramReversalStrategy)
 StrategyRegistry.register("vwap", VwapStrategy)
 StrategyRegistry.register("vwap_cross", VwapStrategy)
+StrategyRegistry.register("sepa_breakout", SepaBreakoutStrategy)

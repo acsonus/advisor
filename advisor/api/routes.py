@@ -4,6 +4,7 @@ import os
 from flask import Blueprint, abort, jsonify, request, send_file
 
 from advisor.backtesting import get_fee_schedule
+from advisor.data import download_data
 from advisor.data.metatrader_client import (
     MetaTraderServerError,
     check_mt5_server_status,
@@ -13,16 +14,26 @@ from advisor.data.metatrader_client import (
     validate_mt5_symbol,
 )
 from advisor.data.validator import validate_period_and_interval, validate_ticker
+from advisor.risk import (
+    RiskLimits,
+    calculate_position_size,
+    check_risk_gate,
+    classify_market_regime,
+    estimate_setup_odds,
+    kelly_fraction,
+)
 from advisor.services.orchestrator import (
     DEFAULT_SAMPLE_TICKERS,
     optimize_strategy_for_ticker,
     run_simulation_for_ticker,
     run_strategies_pipeline,
 )
+from advisor.services.scanner import scan_watchlist
 from advisor.strategies.registry import StrategyRegistry
 
 strategies_bp = Blueprint("strategies", __name__, url_prefix="/api/strategies")
 metatrader_bp = Blueprint("metatrader", __name__, url_prefix="/api/metatrader")
+risk_bp = Blueprint("risk", __name__, url_prefix="/api/risk")
 
 
 def _validate_request_params() -> tuple[str, float, str, str]:
@@ -417,3 +428,134 @@ def metatrader_history():
         "count": len(bars),
         "bars": bars,
     })
+
+
+@risk_bp.route("/regime", methods=["GET"])
+def market_regime():
+    """Classify current market regime and recommended exposure for a benchmark ticker."""
+    ticker_raw = request.args.get("ticker", "^GSPC")
+    period = request.args.get("period", "1y").strip()
+    try:
+        ticker = validate_ticker(ticker_raw)
+        validate_period_and_interval(period, "1d")
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+    try:
+        df = download_data(ticker, period=period, interval="1d").dropna()
+        result = classify_market_regime(df)
+    except Exception as exc:
+        abort(500, description=str(exc))
+
+    return jsonify({"status": "ok", "ticker": ticker, "regime": result.to_dict()})
+
+
+@risk_bp.route("/size", methods=["POST"])
+def position_size():
+    """Calculate fixed-fractional risk-based position size (and optional Kelly)."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = calculate_position_size(
+            equity=float(payload["equity"]),
+            entry=float(payload["entry"]),
+            stop=float(payload["stop"]),
+            risk_pct=float(payload.get("risk_pct", 1.0)),
+            max_position_pct=float(payload.get("max_position_pct", 100.0)),
+            cash=float(payload["cash"]) if payload.get("cash") is not None else None,
+            fee_per_unit=float(payload.get("fee_per_unit", 0.0)),
+            multiplier=float(payload.get("multiplier", 1.0)),
+            lot_size=float(payload.get("lot_size", 1.0)),
+            fractional=bool(payload.get("fractional", False)),
+            target=float(payload["target"]) if payload.get("target") is not None else None,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        abort(400, description=f"Invalid sizing parameters: {exc}")
+
+    response = {"status": "ok", "sizing": res.to_dict()}
+    if "win_rate" in payload and "payoff_ratio" in payload:
+        try:
+            response["kelly"] = kelly_fraction(float(payload["win_rate"]), float(payload["payoff_ratio"]))
+        except (TypeError, ValueError) as exc:
+            abort(400, description=str(exc))
+    return jsonify(response)
+
+
+@risk_bp.route("/gate", methods=["POST"])
+def risk_gate():
+    """Run mechanical pre-trade risk gate checks before order submission."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        limits_raw = payload.get("limits")
+        limits = RiskLimits(**limits_raw) if isinstance(limits_raw, dict) else None
+        res = check_risk_gate(
+            symbol=str(payload["symbol"]),
+            side=str(payload.get("side", "long")),
+            entry=float(payload["entry"]),
+            stop=float(payload["stop"]),
+            quantity=float(payload["quantity"]),
+            equity=float(payload["equity"]),
+            target=float(payload["target"]) if payload.get("target") is not None else None,
+            limits=limits,
+            open_risk_pct=float(payload.get("open_risk_pct", 0.0)),
+            open_positions=int(payload.get("open_positions", 0)),
+            daily_loss_pct=float(payload.get("daily_loss_pct", 0.0)),
+            consecutive_losses=int(payload.get("consecutive_losses", 0)),
+            current_drawdown_pct=float(payload.get("current_drawdown_pct", 0.0)),
+            kill_switch_active=bool(payload.get("kill_switch_active", False)),
+            existing_symbols=payload.get("existing_symbols"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        abort(400, description=f"Invalid risk gate payload: {exc}")
+
+    return jsonify({"status": "ok", "gate": res.to_dict()})
+
+
+@risk_bp.route("/odds", methods=["POST"])
+def setup_odds():
+    """Run block-bootstrap Monte Carlo simulation for a setup's target vs stop odds."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        ticker = validate_ticker(str(payload["ticker"]))
+        entry = float(payload["entry"])
+        stop = float(payload["stop"])
+        target = float(payload["target"])
+        horizon = int(payload.get("horizon", 20))
+        n_paths = min(10000, int(payload.get("n_paths", 2000)))
+        period = str(payload.get("period", "1y")).strip()
+        interval = str(payload.get("interval", "1d")).strip()
+        validate_period_and_interval(period, interval)
+    except (KeyError, TypeError, ValueError) as exc:
+        abort(400, description=f"Invalid odds parameters: {exc}")
+
+    try:
+        df = download_data(ticker, period=period, interval=interval).dropna()
+        odds = estimate_setup_odds(df, entry=entry, stop=stop, target=target, horizon=horizon, n_paths=n_paths)
+    except ValueError as exc:
+        abort(400, description=str(exc))
+    except Exception as exc:
+        abort(500, description=str(exc))
+
+    return jsonify({"status": "ok", "ticker": ticker, "odds": odds.to_dict()})
+
+
+@risk_bp.route("/scan", methods=["GET"])
+def scan_market():
+    """Screen a watchlist for Stage-2 trend alignment, breakouts, and liquidity."""
+    tickers_raw = request.args.get("tickers", "")
+    period = request.args.get("period", "1y").strip()
+    interval = request.args.get("interval", "1d").strip()
+    benchmark_raw = request.args.get("benchmark", "").strip()
+
+    try:
+        validate_period_and_interval(period, interval)
+        tickers = (
+            [validate_ticker(t) for t in tickers_raw.split(",") if t.strip()]
+            if tickers_raw
+            else DEFAULT_SAMPLE_TICKERS
+        )
+        benchmark = validate_ticker(benchmark_raw) if benchmark_raw else None
+    except ValueError as exc:
+        abort(400, description=str(exc))
+
+    result = scan_watchlist(tickers=tickers, period=period, interval=interval, benchmark=benchmark)
+    return jsonify({"status": "ok", **result})

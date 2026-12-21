@@ -72,6 +72,16 @@ class BacktestEngine:
         signals = df[cfg.signal_col].to_numpy()
         n = len(prices)
 
+        if cfg.execution_mode == 'next_open' and n >= 2:
+            # Causal next-bar-open execution: signal emitted on bar i fills at bar i+1 Open
+            shifted = np.empty(n, dtype=object)
+            shifted[0] = 'Hold'
+            shifted[1:] = signals[:-1]
+            signals = shifted
+            exec_prices = df['Open'].to_numpy(dtype=float) if 'Open' in df.columns else prices
+        else:
+            exec_prices = prices
+
         fee_schedule = cfg.resolve_fee_schedule()
         slippage_rate = cfg.slippage_bps / 10_000.0
 
@@ -116,6 +126,7 @@ class BacktestEngine:
                 slippage_rate,
                 float(cfg.initial_cash),
                 atr_values=atr_values,
+                exec_prices=exec_prices,
             )
         else:
             return self._run_legacy_unit(
@@ -169,6 +180,7 @@ class BacktestEngine:
         slippage_rate: float,
         initial_cash: float,
         atr_values: np.ndarray | None = None,
+        exec_prices: np.ndarray | None = None,
     ) -> BacktestResult:
         """
         Simulate realistic cash-constrained execution where position size depends on capital.
@@ -284,32 +296,42 @@ class BacktestEngine:
                     target_price = None
                     entry_index = -1
 
-            if signals[i] == 'Buy' and not in_position and price > 0:
-                exec_buy_price = price * (1.0 + slippage_rate)
-                max_shares = self._max_affordable_shares(cash, price, exec_buy_price, fee_schedule)
+            fill_price = exec_prices[i] if exec_prices is not None else price
+            if signals[i] == 'Buy' and not in_position and fill_price > 0:
+                exec_buy_price = fill_price * (1.0 + slippage_rate)
+                max_shares = self._max_affordable_shares(cash, fill_price, exec_buy_price, fee_schedule)
+                if cfg.risk_per_trade_pct is not None and max_shares >= 1:
+                    stop_dist = None
+                    if cfg.stop_loss_pct is not None:
+                        stop_dist = fill_price * cfg.stop_loss_pct
+                    elif cfg.stop_loss_atr_mult is not None and atr_values is not None and atr_values[i] > 0:
+                        stop_dist = cfg.stop_loss_atr_mult * atr_values[i]
+                    if stop_dist and stop_dist > 0:
+                        risk_shares = int((cash * (cfg.risk_per_trade_pct / 100.0)) // stop_dist)
+                        max_shares = min(max_shares, max(0, risk_shares))
                 if max_shares >= 1:
                     shares = float(max_shares)
-                    entry_fee = fee_schedule.calc_commission(shares, price, side="buy")
+                    entry_fee = fee_schedule.calc_commission(shares, fill_price, side="buy")
                     entry_total_cost = shares * exec_buy_price + entry_fee
                     cash -= entry_total_cost
                     total_fees_paid += entry_fee
                     in_position = True
-                    entry_price_raw = price
-                    peak_price = price
+                    entry_price_raw = fill_price
+                    peak_price = fill_price
                     entry_index = i
                     stop_price = None
                     target_price = None
                     if atr_values is not None:
                         curr_atr = atr_values[i]
                         if cfg.stop_loss_atr_mult is not None:
-                            stop_price = price - (cfg.stop_loss_atr_mult * curr_atr)
+                            stop_price = fill_price - (cfg.stop_loss_atr_mult * curr_atr)
                         if cfg.take_profit_atr_mult is not None:
-                            target_price = price + (cfg.take_profit_atr_mult * curr_atr)
+                            target_price = fill_price + (cfg.take_profit_atr_mult * curr_atr)
                 else:
                     skipped_buys_due_to_cash += 1
-            elif signals[i] == 'Sell' and in_position and price > 0:
-                exec_sell_price = price * (1.0 - slippage_rate)
-                exit_fee = fee_schedule.calc_commission(shares, price, side="sell")
+            elif signals[i] == 'Sell' and in_position and fill_price > 0:
+                exec_sell_price = fill_price * (1.0 - slippage_rate)
+                exit_fee = fee_schedule.calc_commission(shares, fill_price, side="sell")
                 exit_value = shares * exec_sell_price - exit_fee
                 total_fees_paid += exit_fee
                 trade_ret = (
@@ -555,6 +577,8 @@ def backtest_strategy(
     per_share_fee: float = 0.0,
     fixed_fee: float = 0.0,
     max_commission: float | None = None,
+    execution_mode: str = 'close',
+    risk_per_trade_pct: float | None = None,
 ) -> dict:
     """
     Long-only backtest engine function for any strategy emitting Buy/Sell/Hold signals.
@@ -627,6 +651,8 @@ def backtest_strategy(
         stop_loss_atr_mult=stop_loss_atr_mult,
         take_profit_atr_mult=take_profit_atr_mult,
         atr_col=atr_col,
+        execution_mode=execution_mode,
+        risk_per_trade_pct=risk_per_trade_pct,
     )
     result = BacktestEngine(config).run(df)
     return result.to_dict()

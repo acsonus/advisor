@@ -1,7 +1,7 @@
 """Flask application factory."""
 
 from flask import Flask
-from advisor.api.routes import metatrader_bp, risk_bp, strategies_bp
+from advisor.api.routes import metatrader_bp, risk_bp, skills_bp, strategies_bp
 
 
 def create_app(config: dict | None = None) -> Flask:
@@ -39,6 +39,7 @@ def create_app(config: dict | None = None) -> Flask:
     app.register_blueprint(strategies_bp)
     app.register_blueprint(metatrader_bp)
     app.register_blueprint(risk_bp)
+    app.register_blueprint(skills_bp)
 
     @app.route("/api/health", methods=["GET"])
     def health_check():

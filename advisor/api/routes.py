@@ -20,6 +20,7 @@ from advisor.risk import (
     check_risk_gate,
     classify_market_regime,
     estimate_setup_odds,
+    evaluate_open_position,
     kelly_fraction,
 )
 from advisor.services.orchestrator import (
@@ -29,11 +30,24 @@ from advisor.services.orchestrator import (
     run_strategies_pipeline,
 )
 from advisor.services.scanner import scan_watchlist
+from advisor.skills import (
+    GeminiAuthError,
+    GeminiCLINotFoundError,
+    GeminiExecutionError,
+    GeminiSkillRunner,
+    GeminiTimeoutError,
+    InvalidSkillNameError,
+    SkillNotFoundError,
+    check_auth_status,
+    list_skills,
+    start_google_auth_login,
+)
 from advisor.strategies.registry import StrategyRegistry
 
 strategies_bp = Blueprint("strategies", __name__, url_prefix="/api/strategies")
 metatrader_bp = Blueprint("metatrader", __name__, url_prefix="/api/metatrader")
 risk_bp = Blueprint("risk", __name__, url_prefix="/api/risk")
+skills_bp = Blueprint("skills", __name__, url_prefix="/api/skills")
 
 
 def _validate_request_params() -> tuple[str, float, str, str]:
@@ -559,3 +573,140 @@ def scan_market():
 
     result = scan_watchlist(tickers=tickers, period=period, interval=interval, benchmark=benchmark)
     return jsonify({"status": "ok", **result})
+
+
+@risk_bp.route("/manage-position", methods=["POST"])
+def manage_position():
+    """Evaluate an open position (hold / tighten_stop / trim / close) using SEPA & catalyst rules."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        res = evaluate_open_position(
+            symbol=str(payload["symbol"]),
+            side=str(payload.get("side", "long")),
+            entry_price=float(payload["entry_price"]),
+            current_price=float(payload["current_price"]),
+            stop_price=float(payload["stop_price"]),
+            quantity=float(payload.get("quantity", 1.0)),
+            target_price=float(payload["target_price"]) if payload.get("target_price") is not None else None,
+            bars_held=int(payload.get("bars_held", 0)),
+            max_hold_bars=int(payload["max_hold_bars"]) if payload.get("max_hold_bars") is not None else None,
+            regime_exposure_pct=(
+                int(payload["regime_exposure_pct"]) if payload.get("regime_exposure_pct") is not None else None
+            ),
+            days_to_earnings=(
+                int(payload["days_to_earnings"]) if payload.get("days_to_earnings") is not None else None
+            ),
+            trailing_ma=float(payload["trailing_ma"]) if payload.get("trailing_ma") is not None else None,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        abort(400, description=f"Invalid manage-position payload: {exc}")
+
+    return jsonify({"status": "ok", "decision": res.to_dict()})
+
+
+@skills_bp.route("", methods=["GET"])
+def get_available_skills():
+    """HTTP endpoint to list all discovered advisor `.agents/skills/*/SKILL.md` skills."""
+    skills = list_skills()
+    return jsonify({
+        "status": "ok",
+        "count": len(skills),
+        "skills": [skill.to_summary_dict() for skill in skills],
+    })
+
+
+@skills_bp.route("/auth/status", methods=["GET"])
+def get_skills_auth_status():
+    """HTTP endpoint to inspect Gemini CLI and Google authentication readiness."""
+    status = check_auth_status()
+    return jsonify({
+        "status": "ok",
+        "auth": status.to_dict(),
+    })
+
+
+@skills_bp.route("/auth/login", methods=["POST"])
+def initiate_skills_auth_login():
+    """HTTP endpoint returning the sanctioned Google OAuth login command and instructions."""
+    login_info = start_google_auth_login(interactive=False)
+    if not login_info.get("cli_available"):
+        abort(503, description=login_info.get("instructions", "Gemini CLI is unavailable."))
+
+    return jsonify({
+        "status": "ok",
+        "login": login_info,
+    })
+
+
+@skills_bp.route("/analyze", methods=["POST"])
+def analyze_with_skill():
+    """HTTP endpoint to invoke a discovered skill via headless Gemini CLI.
+
+    JSON Body Parameters:
+    ---------------------
+    - skill: str (required) — validated skill name from `.agents/skills/`
+    - ticker: str (optional) — stock/asset ticker symbol
+    - prompt: str (optional) — additional analysis instructions
+    - model: str (optional) — Gemini model identifier (e.g. `auto`, `gemini-2.5-pro`)
+    - timeout: int | float (optional) — execution timeout in seconds (1..600)
+    - output_format: str (optional) — `json` (default) or `text`
+    - approval_mode: str (optional) — `plan` (default), `default`, `auto_edit`, or `yolo`
+    """
+    payload = request.get_json(silent=True) or {}
+    if not isinstance(payload, dict):
+        abort(400, description="Request body must be a JSON object.")
+
+    skill_name = payload.get("skill")
+    if not isinstance(skill_name, str) or not skill_name.strip():
+        abort(400, description="'skill' is required and must be a non-empty string.")
+
+    ticker = payload.get("ticker")
+    if ticker is not None and not isinstance(ticker, str):
+        abort(400, description="'ticker' must be a string.")
+
+    prompt = payload.get("prompt")
+    if prompt is not None and not isinstance(prompt, str):
+        abort(400, description="'prompt' must be a string.")
+
+    model = payload.get("model")
+    if model is not None and not isinstance(model, str):
+        abort(400, description="'model' must be a string.")
+
+    output_format = payload.get("output_format", "json")
+    if not isinstance(output_format, str):
+        abort(400, description="'output_format' must be a string.")
+
+    approval_mode = payload.get("approval_mode")
+    if approval_mode is not None and not isinstance(approval_mode, str):
+        abort(400, description="'approval_mode' must be a string.")
+
+    timeout = payload.get("timeout")
+
+    runner = GeminiSkillRunner()
+    try:
+        result = runner.run(
+            skill_name=skill_name,
+            ticker=ticker,
+            prompt=prompt,
+            model=model,
+            timeout=timeout,
+            output_format=output_format.strip(),
+            approval_mode=approval_mode.strip() if approval_mode else None,
+        )
+    except (InvalidSkillNameError, ValueError) as exc:
+        abort(400, description=str(exc))
+    except SkillNotFoundError as exc:
+        abort(404, description=str(exc))
+    except GeminiAuthError as exc:
+        abort(401, description=str(exc))
+    except GeminiCLINotFoundError as exc:
+        abort(503, description=str(exc))
+    except GeminiTimeoutError as exc:
+        abort(504, description=str(exc))
+    except GeminiExecutionError as exc:
+        abort(502, description=str(exc))
+
+    return jsonify({
+        "status": "ok",
+        "analysis": result.to_dict(),
+    })

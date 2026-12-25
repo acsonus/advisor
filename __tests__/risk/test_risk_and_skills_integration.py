@@ -15,6 +15,7 @@ from advisor.risk import (
     classify_market_regime,
     compute_regime_exposure_series,
     estimate_setup_odds,
+    evaluate_open_position,
     kelly_fraction,
     simulate_trade_paths,
 )
@@ -183,3 +184,50 @@ def test_scanner_and_risk_api_endpoints():
     assert resp_gate.get_json()["gate"]["approved"] is True
 
     assert client.post("/api/risk/size", json={"equity": -100, "entry": 10, "stop": 9}).status_code == 400
+
+
+def test_position_manager_phases_and_api():
+    # Phase 1: normal hold
+    r1 = evaluate_open_position("AAPL", "long", entry_price=100.0, current_price=103.0, stop_price=95.0, quantity=10)
+    assert r1.status == "hold_with_plan_intact"
+    assert r1.action == "hold"
+    assert r1.suggested_stop == 95.0
+
+    # Phase 2: +9% gain -> tighten to breakeven
+    r2 = evaluate_open_position("AAPL", "long", entry_price=100.0, current_price=109.0, stop_price=95.0, quantity=10)
+    assert r2.action == "tighten_stop"
+    assert r2.suggested_stop == 100.0
+
+    # Phase 3: +18% gain -> trim 25% and trail along MA
+    r3 = evaluate_open_position(
+        "AAPL", "long", entry_price=100.0, current_price=118.0, stop_price=95.0, quantity=10, trailing_ma=112.0
+    )
+    assert r3.action == "trim"
+    assert r3.suggested_trim_pct == 25
+    assert r3.suggested_stop == 112.0
+
+    # Earnings in 3 days with < 1R cushion -> close
+    r4 = evaluate_open_position(
+        "NVDA", "long", entry_price=150.0, current_price=151.0, stop_price=140.0, days_to_earnings=3
+    )
+    assert r4.status == "exit_or_reduce_decisively"
+    assert r4.action == "close"
+
+    # Risk-off regime while profitable -> trim 50% + breakeven stop
+    r5 = evaluate_open_position(
+        "IFX.DE", "long", entry_price=40.0, current_price=44.0, stop_price=37.0, regime_exposure_pct=0
+    )
+    assert r5.action == "trim"
+    assert r5.suggested_trim_pct == 50
+    assert r5.suggested_stop == 40.0
+
+    # Flask endpoint
+    app = create_app({"TESTING": True})
+    client = app.test_client()
+    resp = client.post(
+        "/api/risk/manage-position",
+        json={"symbol": "AAPL", "side": "long", "entry_price": 100, "current_price": 109, "stop_price": 95, "quantity": 10},
+    )
+    assert resp.status_code == 200
+    assert resp.get_json()["decision"]["action"] == "tighten_stop"
+    assert client.post("/api/risk/manage-position", json={"symbol": "AAPL", "entry_price": 100, "current_price": 105, "stop_price": 110}).status_code == 400

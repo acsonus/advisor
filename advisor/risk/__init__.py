@@ -7,6 +7,7 @@ from advisor.risk.monte_carlo import (
     estimate_setup_odds,
     simulate_trade_paths,
 )
+from advisor.risk.position_manager import PositionManagementResult, evaluate_open_position
 from advisor.risk.regime import (
     MarketRegimeResult,
     classify_market_regime,
@@ -29,4 +30,6 @@ __all__ = [
     "TradeMonteCarloResult",
     "estimate_setup_odds",
     "simulate_trade_paths",
+    "PositionManagementResult",
+    "evaluate_open_position",
 ]
